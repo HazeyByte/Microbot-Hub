@@ -1231,6 +1231,7 @@ public final class EfficientWalker
         if (motherlodeEntranceRockfalls.failure() != null) return Status.BLOCKED;
         if (isWildernessTravelPaused()) return Status.WALKING;
         if(networkTransportSupport.tzhaarDoorFailure()!=null)return Status.BLOCKED;
+        if (networkTransportSupport.shantayWaterskinFailure() != null) return Status.BLOCKED;
         if (bankTeleportBootstrap.isHousePortalPreview()) return Status.PREVIEW;
         if (doorActionBlocked) return Status.BLOCKED;
         if (fairyRingEquipmentRestore.failed()) return Status.BLOCKED;
@@ -1282,12 +1283,33 @@ public final class EfficientWalker
         return Status.valueOf(((Enum<?>) value).name());
     }
 
+    /**
+     * When the preserved engine rejects a carried-only preview via {@code failNavigation("plan-unavailable")},
+     * it resets its destination to {@code null} while keeping {@code BLOCKED} and {@code ROUTE_UNSUPPORTED}/
+     * {@code SEARCH_LIMIT}. Keep those blocks eligible for bank/route discovery instead of dropping to direct fallback.
+     */
+    static boolean isRecoverableBlockedPreview(Status status, Object engineDestination, PlanningFailure failure)
+    {
+        return status == Status.BLOCKED
+            && engineDestination == null
+            && (failure == PlanningFailure.ROUTE_UNSUPPORTED || failure == PlanningFailure.SEARCH_LIMIT);
+    }
+
     public String getFailureReason() {
         if (routeSubmissionFailure != null) return routeSubmissionFailure;
         if (caveLightFailure != null) return caveLightFailure;
         if(networkTransportSupport.tzhaarDoorFailure()!=null)return networkTransportSupport.tzhaarDoorFailure();
+        if (networkTransportSupport.shantayWaterskinFailure() != null) return networkTransportSupport.shantayWaterskinFailure();
         String reason=apeAtollGreegree.failure();
-        return reason!=null?reason:String.valueOf(getPlanningFailure());
+        if (reason != null) return reason;
+        PlanningFailure failure = getPlanningFailure();
+        if (failure == PlanningFailure.ROUTE_UNSUPPORTED
+            && ShantayPassAccess.needsSouthboundEntry(Rs2Player.getWorldLocation(), getDestination())
+            && !ShantayPassAccess.hasFilledWaterskin())
+        {
+            return ShantayPassAccess.MISSING_WATERSKIN_MESSAGE;
+        }
+        return String.valueOf(failure);
     }
 
     public PlanningFailure getPlanningFailure()
@@ -1305,6 +1327,7 @@ public final class EfficientWalker
         if (routeSubmissionFailure != null) return PlanningFailure.ROUTE_UNSUPPORTED;
         if (routeSubmission.isPending()) return PlanningFailure.NONE;
         if (caveLightFailure != null) return PlanningFailure.ROUTE_UNSUPPORTED;
+        if (networkTransportSupport.shantayWaterskinFailure() != null) return PlanningFailure.ROUTE_UNSUPPORTED;
         if (apeAtollGreegree.failure() != null) return PlanningFailure.ROUTE_UNSUPPORTED;
         if (apeAtollTabletTarget != null) return PlanningFailure.NONE;
         if (isWildernessTravelPaused()) return PlanningFailure.NONE;
@@ -1386,6 +1409,7 @@ public final class EfficientWalker
 
     private void tickWithMouseProfile()
     {
+        WalkerMouseControl.observePlayer(client);
         boolean inputHeld = Microbot.pauseAllScripts.get()
             || net.runelite.client.plugins.microbot.util.input.InputArbiter.isHuman();
         bankTeleportBootstrap.holdPreparationBudget(inputHeld);
@@ -1491,6 +1515,7 @@ public final class EfficientWalker
                 if (MaxPohSupport.insideHouse()
                     && bankTeleportBootstrap.beginHousePortalRecovery(replan, false)) return;
                 boolean randomLanding = networkTransportSupport.consumeObeliskReplan();
+                boolean failedTransport = networkTransportSupport.consumeFailedTransportReplan();
                 boolean swampRetry = networkTransportSupport.consumeStickySwampBankRetry();
                 if (swampRetry && bankTeleportBootstrap.state == BankState.IDLE)
                 {
@@ -1508,7 +1533,18 @@ public final class EfficientWalker
                 }
                 else
                 {
-                    if (randomLanding) networkTransportSupport.clearCompleteRoute();
+                    if (randomLanding || failedTransport) networkTransportSupport.clearCompleteRoute();
+                    // When a transport fails or is blacklisted (minigame, charter, mushtree,
+                    // canoe, etc.), re-enter the bank-aware coordinator instead of calling raw
+                    // startRouteTo with bank supplies disabled — otherwise a failed minigame
+                    // teleport drops straight into a long public/walking fallback even when a
+                    // banked teleport (e.g. Glory, Dueling, Games Necklace, tablet) is available.
+                    if (failedTransport && !randomLanding && !swampRetry
+                        && bankTeleportBootstrap.shouldReplanViaBankAfterFailure(replan))
+                    {
+                        bankTeleportBootstrap.recordPostFailureBankReplan(replan);
+                        if (walkToDirect(replan)) return;
+                    }
                     refreshTransportExtensions(replan);
                     if (randomLanding && config.useTeleportations()
                         && !catalogTeleportSupport.availableLandings(Rs2Player.getWorldLocation(), replan).isEmpty())
@@ -1589,13 +1625,23 @@ public final class EfficientWalker
         networkTransportSupport.clearCompleteRoute();
         if (target != null)
         {
-            refreshTransportExtensions(target);
             if (bankTeleportBootstrap.state == BankState.WALKING_TO_BANK)
             {
+                refreshTransportExtensions(target);
                 bankTeleportBootstrap.startProvenBankWalk();
+            }
+            else if (bankTeleportBootstrap.shouldReplanViaBankAfterFailure(target))
+            {
+                bankTeleportBootstrap.recordPostFailureBankReplan(target);
+                if (!walkToDirect(target))
+                {
+                    refreshTransportExtensions(target);
+                    invoke("startRouteTo", new Class<?>[]{WorldPoint.class}, target);
+                }
             }
             else
             {
+                refreshTransportExtensions(target);
                 invoke("startRouteTo", new Class<?>[]{WorldPoint.class}, target);
             }
         }
@@ -2623,8 +2669,13 @@ public final class EfficientWalker
         private int weightedWorld;
         private final WeightedRouteAdvisor weightedRouteAdvisor =
             new WeightedRouteAdvisor(catalogTeleportSupport,
-                request -> WildernessTravelPolicy.plan(request, config.allowWildernessTravel()))
+                (request, excluded) -> WildernessTravelPolicy.plan(request, config.allowWildernessTravel(), excluded),
+                null)
+                .withTransportGraph(net.runelite.client.plugins.microbot.droefficientwalker.support.Rs2PathApi::getTransportsForOrdering)
                 .withDiagnostics(message -> debug("bank-diagnostic {}", message));
+        private static final int MAX_POST_FAILURE_BANK_REPLANS = 2;
+        private WorldPoint postFailureBankReplanTarget;
+        private int postFailureBankReplanCount;
         private WorldPoint weightedAnalyzedTarget;
         private WeightedRouteAdvisor.Advice weightedAdvice;
         private Map<Integer, Integer> pendingWithdrawals = Map.of();
@@ -2728,6 +2779,32 @@ public final class EfficientWalker
                 && bankSuppliesAllowed();
         }
 
+        boolean shouldReplanViaBankAfterFailure(WorldPoint target)
+        {
+            if (target == null || !shouldCoordinateBankedTeleports() || Rs2Player.isTeleBlocked())
+            {
+                return false;
+            }
+            return !Objects.equals(target, postFailureBankReplanTarget)
+                || postFailureBankReplanCount < MAX_POST_FAILURE_BANK_REPLANS;
+        }
+
+        void recordPostFailureBankReplan(WorldPoint target)
+        {
+            if (Objects.equals(target, postFailureBankReplanTarget))
+            {
+                postFailureBankReplanCount++;
+            }
+            else
+            {
+                postFailureBankReplanTarget = target;
+                postFailureBankReplanCount = 1;
+            }
+            clear();
+            debug("bank-coordinator re-entering bank-aware planning after transport failure target={} attempt={}",
+                target, postFailureBankReplanCount);
+        }
+
         boolean isBusy()
         {
             return state != BankState.IDLE;
@@ -2799,42 +2876,53 @@ public final class EfficientWalker
             completeProgress = progress;
             boolean wilderness = config.allowWildernessTravel();
             List<WeightedRouteAdvisor.BankedTeleportOption> options = snapshotBankedTeleportOptions(target);
+            java.util.function.Predicate<Transport> excluded = networkTransportSupport.runtimeTransportExcluder(target);
             state = BankState.DISCOVERING_COMPLETE_ROUTE;
             stateStartedTick = client.getTickCount();
-            completeDiscovery = bankExecutor().submit(() -> new CompleteRouteDiscovery(
-                request -> WildernessTravelPolicy.plan(request, wilderness),
-                (edges, prefix) -> Microbot.getClientThread().invoke(() -> {
-                    if (world != client.getWorld() || signature != observationInventorySignature()
-                        || !Objects.equals(target, pendingTarget) || !Rs2Bank.isOpen())
-                        throw new java.util.concurrent.CancellationException("Travel state changed");
-                    Rs2TransportLoadout loadout = TransportSupplyPlanner.supplies(edges,
-                        Rs2WalkerBankingPlanner::getMissingTransportEdgeLoadout,
-                        id -> bank.getOrDefault(id,0), Rs2Inventory::itemQuantity);
-                    if (!loadout.isSatisfiable()) {
-                        debug("complete-route loadout rejected reason=edge-supplies prefix={} transports={}",prefix,
-                            edges.stream().map(Rs2TransportEdge::getDisplayInfo).collect(java.util.stream.Collectors.toList()));
-                        return loadout;
-                    }
-                    Map<Integer,Integer> required = new LinkedHashMap<>(loadout.getWithdrawals());
-                    for (var entry : prefix.entrySet()) {
-                        ItemComposition item = client.getItemDefinition(entry.getKey());
-                        boolean consumed = item != null && item.getInventoryActions() != null
-                            && Arrays.stream(item.getInventoryActions()).anyMatch("Break"::equalsIgnoreCase);
-                        required.merge(entry.getKey(),entry.getValue(), consumed ? Integer::sum : Math::max);
-                    }
-                    if (!containsRequirements(bank,required)) {
-                        debug("complete-route loadout rejected reason=bank-stock required={}",required);
-                        return Rs2TransportLoadout.unavailable();
-                    }
-                    String capacityRejection=BankCandidateCapacity.rejection(client,required);
-                    if (!capacityRejection.isEmpty()) {
-                        debug("complete-route loadout rejected reason={} required={}",capacityRejection,required);
-                        return Rs2TransportLoadout.unavailable();
-                    }
-                    return new Rs2TransportLoadout(required,loadout.getEquipmentItemIds(),true);
-                }), message -> debug("complete-route {}",message), System::nanoTime)
-                .withProgress(progress::set)
-                .compare(start,target,true,options,this::completeRouteSearchPriority));
+            completeDiscovery = bankExecutor().submit(() -> {
+                TeleportSearchPriority priority = TeleportSearchPriority.forTarget(target,
+                    net.runelite.client.plugins.microbot.droefficientwalker.support.Rs2PathApi.getTransportsForOrdering());
+                return new CompleteRouteDiscovery(
+                    request -> WildernessTravelPolicy.plan(request, wilderness, excluded),
+                    (edges, prefix) -> Microbot.getClientThread().invoke(() -> {
+                        if (world != client.getWorld() || signature != observationInventorySignature()
+                            || !Objects.equals(target, pendingTarget) || !Rs2Bank.isOpen())
+                            throw new java.util.concurrent.CancellationException("Travel state changed");
+                        Rs2TransportLoadout loadout = TransportSupplyPlanner.supplies(edges,
+                            Rs2WalkerBankingPlanner::getMissingTransportEdgeLoadout,
+                            id -> bank.getOrDefault(id,0), Rs2Inventory::itemQuantity);
+                        if (!loadout.isSatisfiable()) {
+                            debug("complete-route loadout rejected reason=edge-supplies prefix={} transports={}",prefix,
+                                edges.stream().map(Rs2TransportEdge::getDisplayInfo).collect(java.util.stream.Collectors.toList()));
+                            return loadout;
+                        }
+                        Map<Integer,Integer> required = new LinkedHashMap<>(loadout.getWithdrawals());
+                        for (var entry : prefix.entrySet()) {
+                            ItemComposition item = client.getItemDefinition(entry.getKey());
+                            boolean consumed = item != null && item.getInventoryActions() != null
+                                && Arrays.stream(item.getInventoryActions()).anyMatch("Break"::equalsIgnoreCase);
+                            required.merge(entry.getKey(),entry.getValue(), consumed ? Integer::sum : Math::max);
+                        }
+                        if (!containsRequirements(bank,required)) {
+                            debug("complete-route loadout rejected reason=bank-stock required={}",required);
+                            return Rs2TransportLoadout.unavailable();
+                        }
+                        String capacityRejection=BankCandidateCapacity.rejection(client,required);
+                        if (!capacityRejection.isEmpty()) {
+                            debug("complete-route loadout rejected reason={} required={}",capacityRejection,required);
+                            return Rs2TransportLoadout.unavailable();
+                        }
+                        return new Rs2TransportLoadout(required,loadout.getEquipmentItemIds(),true);
+                    }), message -> debug("complete-route {}",message), System::nanoTime)
+                    .withProgress(progress::set)
+                    .withAdmissibility(choice -> Microbot.getClientThread().runOnClientThreadOptional(() -> {
+                        if (world != client.getWorld() || signature != observationInventorySignature()
+                            || !Objects.equals(target, pendingTarget) || !Rs2Bank.isOpen())
+                            throw new java.util.concurrent.CancellationException("Travel state changed");
+                        return networkTransportSupport.canExecuteCompleteRoute(choice);
+                    }).orElse(false))
+                    .compare(start,target,true,options,(landing, dest) -> priority.score(landing));
+            });
             Microbot.status = "Comparing complete travel times.";
         }
 
@@ -2956,19 +3044,9 @@ public final class EfficientWalker
 
         private int completeRouteSearchPriority(WorldPoint landing, WorldPoint target)
         {
-            int best = WeightedRouteAdvisor.teleportSearchDistance(landing, target);
-            // Ordering only: a tablet near an entry ring must not be buried simply
-            // because its landing is far from the destination. No candidate is discarded.
-            for (Set<Transport> edges : net.runelite.client.plugins.microbot.droefficientwalker.support.Rs2PathApi.getTransports().values())
-                for (Transport edge : edges)
-                    if (edge.getType() == TransportType.FAIRY_RING)
-                    {
-                        int approach = WeightedRouteAdvisor.teleportSearchDistance(landing, edge.getOrigin());
-                        int onward = WeightedRouteAdvisor.teleportSearchDistance(edge.getDestination(), target);
-                        long hint = (long) approach + 10 + onward;
-                        if (hint < best) best = (int) hint;
-                    }
-            return best;
+            return TeleportSearchPriority.forTarget(target,
+                net.runelite.client.plugins.microbot.droefficientwalker.support.Rs2PathApi.getTransportsForOrdering())
+                .score(landing);
         }
 
         private long observationInventorySignature()
@@ -3275,6 +3353,8 @@ public final class EfficientWalker
 
         void cancel()
         {
+            postFailureBankReplanTarget = null;
+            postFailureBankReplanCount = 0;
             cancelBankAction();
             cancelFairyRingCandidateAnalysis();
             cancelTransportRequirementAnalysis();
@@ -3314,10 +3394,12 @@ public final class EfficientWalker
             }
 
             WorldPoint target = pendingTarget;
-            if (target == null || !target.equals(invokeEngine("getDestination", NO_TYPES)))
+            Object engineDestination = invokeEngine("getDestination", NO_TYPES);
+            if (target == null || (!target.equals(engineDestination)
+                && !isRecoverableBlockedPreview(status, engineDestination, rawPlanningFailure())))
             {
-                // A plan-unavailable block clears the engine destination; nothing more will arrive,
-                // so fall back now instead of idling out the full preview timeout.
+                // A plan-unavailable block clears the engine destination; only fall back when
+                // it is not a recoverable unsupported/search-limit block that bank discovery can solve.
                 if (status == Status.BLOCKED
                         || client.getTickCount() - stateStartedTick >= FINAL_PREVIEW_TIMEOUT_TICKS)
                     fallbackToDirect("initial preview unavailable");
@@ -3386,7 +3468,8 @@ public final class EfficientWalker
             if (!Objects.equals(weightedAnalyzedTarget, target) && bankMirrorKnown()
                 && routeCost >= MIN_ROUTE_COST_FOR_MINECART_BANK_PROBE
                 && (networkTransportSupport.hasBankBackedMinecartCandidate(target)
-                    || networkTransportSupport.hasBankBackedAlKharidTollCandidate(target)))
+                    || networkTransportSupport.hasBankBackedAlKharidTollCandidate(target)
+                    || networkTransportSupport.hasBankBackedShantayPassCandidate(target)))
             {
                 beginWeightedRouteAnalysis(target);
                 return;
@@ -3421,7 +3504,8 @@ public final class EfficientWalker
         private boolean shouldAnalyzeWeightedRoute(WorldPoint target, int routeCost)
         {
             if (target == null || (routeCost < MIN_ROUTE_COST_FOR_WEIGHTED_ANALYSIS
-                && !networkTransportSupport.activePreviewUsesMaxPoh()))
+                && !networkTransportSupport.activePreviewUsesMaxPoh()
+                && !networkTransportSupport.activePreviewUsesMinigame()))
             {
                 return false;
             }
@@ -3447,6 +3531,7 @@ public final class EfficientWalker
             List<WeightedRouteAdvisor.BankedTeleportOption> bankedTeleportOptions = allowBank
                 ? snapshotBankedTeleportOptions(target)
                 : List.of();
+            java.util.function.Predicate<Transport> excluded = networkTransportSupport.runtimeTransportExcluder(target);
 
             WorldPoint nearbyBank = hasImmediateBankAccess() ? start : null;
             weightedInventorySignature = observationInventorySignature();
@@ -3454,7 +3539,7 @@ public final class EfficientWalker
             state = BankState.ANALYZING_WEIGHTED_ROUTE;
             stateStartedTick = client.getTickCount();
             weightedRouteAnalysis = bankExecutor().submit(() ->
-                weightedRouteAdvisor.analyze(start, target, allowBank, bankedTeleportOptions, directUnavailable, nearbyBank));
+                weightedRouteAdvisor.analyze(start, target, allowBank, bankedTeleportOptions, directUnavailable, nearbyBank, excluded));
             Microbot.status = "Comparing complete travel routes.";
             debug("weighted-route analysis started start={} target={} bankedTeleportCandidates={} economics=ignored",
                 start, target, bankedTeleportOptions.size());
@@ -4255,11 +4340,12 @@ public final class EfficientWalker
             java.util.concurrent.atomic.AtomicReference<BankTransportRequirements> fallback =
                 new java.util.concurrent.atomic.AtomicReference<>();
             supplyFallback = fallback;
+            java.util.function.Predicate<Transport> excluded = networkTransportSupport.runtimeTransportExcluder(target);
             state = BankState.ANALYZING_TRANSPORT_REQUIREMENTS;
             stateStartedTick = client.getTickCount();
             Microbot.status = "Comparing fastest banked travel supplies.";
             transportRequirementAnalysis = bankExecutor().submit(() ->
-                bankBackedTransportRequirements(target, includeFairyRing, bankStart, selectedEdges, fallback));
+                bankBackedTransportRequirements(target, includeFairyRing, bankStart, selectedEdges, fallback, excluded));
             debug("bank-coordinator checking travel supplies at current bank target={}", target);
         }
 
@@ -4344,13 +4430,22 @@ public final class EfficientWalker
             List<Rs2TransportEdge> selectedEdges,
             java.util.concurrent.atomic.AtomicReference<BankTransportRequirements> fallback)
         {
+            return bankBackedTransportRequirements(target, includeFairyRing, bankStart, selectedEdges, fallback, null);
+        }
+
+        private BankTransportRequirements bankBackedTransportRequirements(
+            WorldPoint target, boolean includeFairyRing, WorldPoint bankStart,
+            List<Rs2TransportEdge> selectedEdges,
+            java.util.concurrent.atomic.AtomicReference<BankTransportRequirements> fallback,
+            java.util.function.Predicate<Transport> excluded)
+        {
             // Publish no speculative reserves while a chosen route is being admitted. A timeout
             // or rejected transition must never turn that route into unrelated withdrawals.
             BankTransportRequirements noSupplies = new BankTransportRequirements(Map.of(), "none", false);
             fallback.set(noSupplies);
             List<Rs2TransportEdge> edges = selectedEdges.isEmpty()
                 ? TransportSupplyPlanner.plan(bankStart, target,
-                    request -> WildernessTravelPolicy.plan(request, config.allowWildernessTravel())) : selectedEdges;
+                    request -> WildernessTravelPolicy.plan(request, config.allowWildernessTravel(), excluded)) : selectedEdges;
             if (!Microbot.getClientThread().runOnClientThreadOptional(
                 () -> networkTransportSupport.canExecuteSelectedEdges(edges)).orElse(false))
             {
@@ -4385,6 +4480,16 @@ public final class EfficientWalker
                 summary.append("Moonclan runes");
             }
 
+            Map<Integer, Integer> shantayPass =
+                networkTransportSupport.bankBackedShantayPassRequirements(target);
+            int shantayCoins = shantayPass.getOrDefault(ItemID.COINS, 0);
+            if (shantayPass.containsKey(ItemID.SHANTAY_PASS) && Rs2Bank.count(ItemID.SHANTAY_PASS) > 0)
+            {
+                withdrawals.merge(ItemID.SHANTAY_PASS, 1, Math::max);
+                if (summary.length() > 0) summary.append(" + ");
+                summary.append("Shantay pass");
+            }
+
             // Already standing at an open bank: let the bank-aware planner
             // compare providers once after supplying fares. Resolving another bank here
             // could spend the entire deadline searching for a bank hundreds of tiles away.
@@ -4396,7 +4501,7 @@ public final class EfficientWalker
             int minecartReserve = networkTransportSupport.bankBackedMinecartFareRequirement(target);
             int karamjaReserve = networkTransportSupport.bankBackedKaramjaFareRequirement(target);
             int tollReserve = networkTransportSupport.bankBackedAlKharidTollRequirement(target);
-            int coinReserve = Math.max(Math.max(Math.max(charterReserve, minecartReserve), karamjaReserve), tollReserve);
+            int coinReserve = Math.max(Math.max(Math.max(Math.max(charterReserve, minecartReserve), karamjaReserve), tollReserve), shantayCoins);
             if (coinReserve > 0)
             {
                 int missingCoins = Math.max(0, coinReserve - Rs2Inventory.itemQuantity(ItemID.COINS));
@@ -4430,6 +4535,14 @@ public final class EfficientWalker
                             summary.append(" + ");
                         }
                         summary.append("Al Kharid toll");
+                    }
+                    if (shantayCoins > 0)
+                    {
+                        if (summary.length() > 0)
+                        {
+                            summary.append(" + ");
+                        }
+                        summary.append("Shantay pass coins");
                     }
                 }
             }

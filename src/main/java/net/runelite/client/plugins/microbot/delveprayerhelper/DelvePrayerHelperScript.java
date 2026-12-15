@@ -11,9 +11,8 @@ import net.runelite.client.plugins.microbot.util.prayer.Rs2Prayer;
 import net.runelite.client.plugins.microbot.util.prayer.Rs2PrayerEnum;
 
 import javax.inject.Inject;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 @Slf4j
@@ -24,8 +23,12 @@ public class DelvePrayerHelperScript extends Script {
 
     private DelvePrayerHelperState state = DelvePrayerHelperState.IDLE;
 
-    final Map<Integer, Projectile> incomingProjectiles = new HashMap<>();
-    private long lastProjectileTime = 0;
+    private static final int CYCLES_PER_TICK = 30;
+
+    final Map<Projectile, Integer> incomingProjectiles = new ConcurrentHashMap<>();
+
+    private volatile int tickCount = -1;
+    private volatile int tickStartCycle;
 
 	@Inject
 	public DelvePrayerHelperScript(DelvePrayerHelperPlugin plugin, DelvePrayerHelperConfig config) {
@@ -48,11 +51,24 @@ public class DelvePrayerHelperScript extends Script {
         return true;
     }
 
+    void onGameTick(int tickCount, int gameCycle) {
+        this.tickCount = tickCount;
+        tickStartCycle = gameCycle;
+        incomingProjectiles.keySet().removeIf(p -> p.getEndCycle() < gameCycle);
+    }
+
+    void track(Projectile projectile) {
+        if (tickCount < 0) {
+            return;
+        }
+        incomingProjectiles.computeIfAbsent(projectile, p -> tickCount + Math.floorDiv(p.getEndCycle() - tickStartCycle, CYCLES_PER_TICK));
+    }
+
     void handleProjectiles() {
-        int currentCycle = Microbot.getClient().getGameCycle();
         Rs2NpcModel boss = Microbot.getRs2NpcCache().query().where(n -> n.getName() != null && n.getName().contains("Doom of Mokhaiotl")).nearest();
 
-        incomingProjectiles.entrySet().removeIf(e -> e.getKey() < currentCycle);
+        int currentTick = tickCount;
+        incomingProjectiles.values().removeIf(impactTick -> impactTick < currentTick);
 
         boolean bossAlive = boss != null && !boss.getNpc().isDead();
 
@@ -67,34 +83,22 @@ public class DelvePrayerHelperScript extends Script {
         }
 
         if (incomingProjectiles.isEmpty()) {
-            long now = System.currentTimeMillis();
-
-            if (now - lastProjectileTime > 1000) {
-                Rs2Prayer.toggle(Rs2Prayer.getActiveProtectionPrayer(), false);
-                toggleOffensivePrayer();
-
-                state = DelvePrayerHelperState.IDLE;
-
-                Microbot.status = state.toString();
-            }
-
+            toggleOffensivePrayer();
             return;
         }
 
         // Find soonest impact
-        Map.Entry<Integer, Projectile> next = incomingProjectiles.entrySet().stream()
-                .min(Comparator.comparingInt(Map.Entry::getKey))
+        Map.Entry<Projectile, Integer> next = incomingProjectiles.entrySet().stream()
+                .filter(e -> e.getValue() - currentTick > 1)
+                .min(Map.Entry.<Projectile, Integer>comparingByValue().thenComparingInt(e -> e.getKey().getEndCycle()))
                 .orElse(null);
 
         if (next == null) {
             return;
         }
 
-        lastProjectileTime = System.currentTimeMillis();
-        int ticksUntilImpact = (next.getKey() - currentCycle) / 30;
-
-        if (ticksUntilImpact <= 1)  {
-            switchPrayer(next.getValue());
+        if (next.getValue() - currentTick <= 2)  {
+            switchPrayer(next.getKey());
         }
     }
 
@@ -127,6 +131,10 @@ public class DelvePrayerHelperScript extends Script {
             boolean shielded = doom != null && doom.getName().contains("(Shielded)");
             Rs2Prayer.toggle(Rs2Prayer.getBestRangePrayer(), !config.noOffensivePrayerInShieldPhase() || !shielded);
         }
+    }
+
+    public DelvePrayerHelperState getState() {
+        return state;
     }
 
     public boolean isOffensivePrayerOn() {

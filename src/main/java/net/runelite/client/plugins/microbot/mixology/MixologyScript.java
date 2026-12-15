@@ -18,8 +18,10 @@ import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
 import net.runelite.client.plugins.microbot.util.math.Rs2Random;
 import net.runelite.client.plugins.microbot.util.player.Rs2Player;
 import net.runelite.client.plugins.microbot.util.walker.Rs2Walker;
+import net.runelite.client.plugins.microbot.util.walker.WalkerState;
 import net.runelite.client.plugins.microbot.util.widget.Rs2Widget;
 import net.runelite.client.plugins.microbot.api.tileobject.models.Rs2TileObjectModel;
+import org.slf4j.event.Level;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -42,6 +44,18 @@ public class MixologyScript extends Script {
     public int alembicQuickActionTicks = 0;
     public AlchemyObject digweed;
     public int leverRetries = 0;
+    static final int MAX_UNREACHABLE_WALKS = 3;
+    static final String LAB_UNREACHABLE = "Mixology stopped: it can't find a way to the Mastering Mixology lab in Aldarin (Varlamore).";
+    static final String LAB_UNREACHABLE_ADVICE = "Walk to the lab yourself, or allow teleports in the Web Walker settings, then turn Mixology on again.";
+    static final String BANK_UNREACHABLE = "Mixology stopped: it can't reach the bank inside the lab from where you are standing.";
+    static final String BANK_UNREACHABLE_ADVICE = "Move next to the lab bank, then turn Mixology on again.";
+    static final int MAX_FAILED_ATTEMPTS = 5;
+    static final String DEPOSIT_FAILED = "Mixology stopped: it couldn't deposit the paste in your inventory into the bank.";
+    static final String REFINER_FAILED = "Mixology stopped: it couldn't click the Refiner.";
+    static final String RESTART_ADVICE = "Stand next to the lab bank chest, then turn Mixology on again.";
+    int unreachableWalks = 0;
+    int failedDeposits = 0;
+    int failedRefinerClicks = 0;
     public List<PotionModifier> customOrder = Arrays.asList(
             PotionModifier.CRYSTALISED,
             PotionModifier.CONCENTRATED,
@@ -63,6 +77,10 @@ public class MixologyScript extends Script {
         currentAgaPoints = 0;
         currentLyePoints = 0;
         leverRetries = 0;
+        unreachableWalks = 0;
+        failedDeposits = 0;
+        failedRefinerClicks = 0;
+        mixologyState = MixologyState.IDLE;
         if (!Rs2AntibanSettings.naturalMouse) {
             Microbot.log("Hey! Did you know this script works really well with natural mouse? Feel free to enable it in the antiban settings.");
         }
@@ -82,8 +100,8 @@ public class MixologyScript extends Script {
                 boolean isInMinigame = Rs2Widget.getWidget(882, 2) != null;
 
 
-                if (!isInMinigame && mixologyState != MixologyState.REFINER) {
-                    Rs2Walker.walkTo(1395, 9322, 0, 2);
+                if (!isInMinigame && mixologyState != MixologyState.REFINER && mixologyState != MixologyState.BANK) {
+                    handleLabWalk(Rs2Walker.walkWithState(new WorldPoint(1395, 9322, 0), 2), LAB_UNREACHABLE, LAB_UNREACHABLE_ADVICE);
                     return;
                 }
 
@@ -147,24 +165,34 @@ public class MixologyScript extends Script {
 
                 switch (mixologyState) {
                     case BANK:
-                        if (Rs2Inventory.hasItem("paste")) {
-                            if (Rs2Bank.openBank()) {
-                                Rs2Bank.depositAll();
-                            }
+                        if (hasPaste()) {
+                            bankPaste();
                             return;
                         }
+                        failedDeposits = 0;
                         mixologyState = MixologyState.MIX_POTION_STAGE_1;
                         break;
                     case REFINER:
                         String herb = "";
                         WorldPoint bankLocation = new WorldPoint(1398, 9313, 0);
                         if (Rs2Player.getWorldLocation().distanceTo(bankLocation) > 10) {
-                            Rs2Walker.walkTo(bankLocation);
+                            handleLabWalk(Rs2Walker.walkWithState(bankLocation), BANK_UNREACHABLE, BANK_UNREACHABLE_ADVICE);
                             return;
                         }
 
-                        if (Rs2Inventory.hasItem(config.agaHerb().toString()) || Rs2Inventory.hasItem(config.lyeHerb().toString()) || Rs2Inventory.hasItem(config.moxHerb().toString())) {
-                            Microbot.getRs2TileObjectCache().query().withId(ObjectID.MM_LAB_MILL).interact();
+                        if (Rs2Inventory.hasItem(config.agaHerb().toString(), true) || Rs2Inventory.hasItem(config.lyeHerb().toString(), true) || Rs2Inventory.hasItem(config.moxHerb().toString(), true)) {
+                            if (!Microbot.getRs2TileObjectCache().query().withId(ObjectID.MM_LAB_MILL).interact()) {
+                                if (++failedRefinerClicks >= MAX_FAILED_ATTEMPTS) {
+                                    stopWith(REFINER_FAILED + " " + RESTART_ADVICE);
+                                    return;
+                                }
+                                Rs2TileObjectModel refiner = Microbot.getRs2TileObjectCache().query().withId(ObjectID.MM_LAB_MILL).nearest();
+                                if (refiner != null) {
+                                    Rs2Walker.walkTo(refiner.getWorldLocation(), 2);
+                                }
+                                return;
+                            }
+                            failedRefinerClicks = 0;
                             Rs2Player.waitForAnimation();
                             sleepGaussian(450, 150);
                             if (!config.useQuickActionRefiner()) {
@@ -327,6 +355,42 @@ public class MixologyScript extends Script {
             }
         }, 0, 100, TimeUnit.MILLISECONDS);
         return true;
+    }
+
+    void handleLabWalk(WalkerState walkerState, String problem, String advice) {
+        if (walkerState != WalkerState.UNREACHABLE) {
+            unreachableWalks = 0;
+            return;
+        }
+        if (++unreachableWalks < MAX_UNREACHABLE_WALKS) {
+            return;
+        }
+        String reason = Rs2Walker.getLastUnreachableReason();
+        stopWith(reason == null || reason.isEmpty()
+                ? problem + " " + advice
+                : problem + " " + reason + " " + advice);
+    }
+
+    void bankPaste() {
+        if (!Rs2Bank.openBank()) {
+            return;
+        }
+        Rs2Bank.depositAll(ItemID.MM_MOX_PASTE);
+        Rs2Bank.depositAll(ItemID.MM_AGA_PASTE);
+        Rs2Bank.depositAll(ItemID.MM_LYE_PASTE);
+        if (!sleepUntil(() -> !hasPaste(), 3000) && ++failedDeposits >= MAX_FAILED_ATTEMPTS) {
+            stopWith(DEPOSIT_FAILED + " " + RESTART_ADVICE);
+        }
+    }
+
+    void stopWith(String message) {
+        Microbot.log(message, Level.WARN);
+        shutdown();
+        Microbot.stopPlugin(MixologyPlugin.class);
+    }
+
+    static boolean hasPaste() {
+        return Rs2Inventory.hasItem(ItemID.MM_MOX_PASTE) || Rs2Inventory.hasItem(ItemID.MM_AGA_PASTE) || Rs2Inventory.hasItem(ItemID.MM_LYE_PASTE);
     }
 
     private boolean hasAllFulFilledItems() {

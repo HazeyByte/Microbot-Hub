@@ -28,6 +28,8 @@ import java.util.stream.Collectors;
 
 public class SandCrabScript extends Script {
 
+    static final int RESET_AGGRO_DISTANCE = 30;
+
     public int afkTimer = 0;
     public int hijackTimer = 0;
     private boolean DisableInventorySetup;
@@ -57,11 +59,17 @@ public class SandCrabScript extends Script {
 
     public boolean run(SandCrabConfig config, SandCrabPlugin plugin) {
         startLocation = null;
+        state = State.FIGHT;
+        afkTimer = 0;
+        hijackTimer = 0;
+        timesHopped = 0;
+        currentScanLocation = null;
         if (config.threeNpcs()) {
             sandCrabLocations = initSandCrabLocations.stream().filter(x -> x.hasThreeNpcs).collect(Collectors.toList());
         } else {
             sandCrabLocations = initSandCrabLocations.stream().collect(Collectors.toList());
         }
+        resetScanLocations();
         mainScheduledFuture = scheduledExecutorService.scheduleWithFixedDelay(() -> {
             try {
                 if (!Microbot.isLoggedIn()) return;
@@ -113,10 +121,7 @@ public class SandCrabScript extends Script {
                     resetAggro(plugin);
                     resetAfkTimer();
                 }
-                currentScanLocation = sandCrabLocations.stream()
-                        .filter(x -> !x.isScanned())
-                        .min(Comparator.comparingInt(x -> x.getWorldPoint().distanceTo(playerLocation)))
-                        .orElse(null);
+                currentScanLocation = nearestUnscannedLocation(playerLocation);
 
                 if (sandCrabLocations.stream()
                         .noneMatch(x -> x.getWorldPoint()
@@ -267,6 +272,11 @@ public class SandCrabScript extends Script {
         WorldPoint start = startLocation;
         if (playerLocation == null || start == null) return;
 
+        if (playerLocation.distanceTo(start) > RESET_AGGRO_DISTANCE) {
+            state = State.WALK_BACK;
+            return;
+        }
+
         boolean walkedFarEnough = false;
         if (playerLocation.getX() > 1805) {
             walkedFarEnough = Rs2Walker.walkTo(new WorldPoint(Rs2Random.between(1844, 1849), 3496, 0));
@@ -290,6 +300,7 @@ public class SandCrabScript extends Script {
         boolean backToInitialLocation = Rs2Walker.walkTo(start, 0);
         if (!backToInitialLocation) return;
 
+        currentScanLocation = nearestUnscannedLocation(start);
         resetAfkTimer();
     }
 
@@ -310,11 +321,15 @@ public class SandCrabScript extends Script {
         return false;
     }
 
-    private void scanSandCrabLocations(SandCrabConfig config, WorldPoint playerLocation) {
-        currentScanLocation = sandCrabLocations.stream()
+    private ScanLocation nearestUnscannedLocation(WorldPoint worldPoint) {
+        return sandCrabLocations.stream()
                 .filter(x -> !x.isScanned())
-                .min(Comparator.comparingInt(x -> x.getWorldPoint().distanceTo(playerLocation)))
+                .min(Comparator.comparingInt(x -> x.getWorldPoint().distanceTo(worldPoint)))
                 .orElse(null);
+    }
+
+    private void scanSandCrabLocations(SandCrabConfig config, WorldPoint playerLocation) {
+        currentScanLocation = nearestUnscannedLocation(playerLocation);
 
         if (currentScanLocation == null) {
 

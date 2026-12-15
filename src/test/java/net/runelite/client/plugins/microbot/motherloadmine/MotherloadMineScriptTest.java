@@ -2,10 +2,16 @@ package net.runelite.client.plugins.microbot.motherloadmine;
 
 import net.runelite.api.Player;
 import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.gameval.ItemID;
 import net.runelite.client.plugins.microbot.api.player.models.Rs2PlayerModel;
+import net.runelite.client.plugins.microbot.inventorysetups.InventorySetupsItem;
+import net.runelite.client.plugins.microbot.inventorysetups.InventorySetupsStackCompareID;
 import net.runelite.client.plugins.microbot.motherloadmine.enums.MLMMiningSpot;
 import net.runelite.client.plugins.microbot.util.antiban.enums.Activity;
+import net.runelite.client.plugins.microbot.util.equipment.Rs2Equipment;
+import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -17,7 +23,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -153,6 +161,76 @@ public final class MotherloadMineScriptTest {
         assertTrue(MotherloadMineScript.canGetHammer(true, true, 0));
         assertTrue(MotherloadMineScript.canGetHammer(false, false, 0));
         assertTrue(MotherloadMineScript.canGetHammer(false, true, 1));
+    }
+
+    @Test
+    void enabledInventorySetupIsCheckedOnceEvenWhenAPickaxeIsCarried() {
+        assertTrue(MotherloadMineScript.needsInventorySetup(true, true, false));
+        assertFalse(MotherloadMineScript.needsInventorySetup(true, true, true));
+    }
+
+    @Test
+    void disabledInventorySetupOnlyRunsWithoutAPickaxe() {
+        assertFalse(MotherloadMineScript.needsInventorySetup(true, false, false));
+        assertTrue(MotherloadMineScript.needsInventorySetup(false, false, false));
+        assertTrue(MotherloadMineScript.needsInventorySetup(false, true, true));
+    }
+
+    @Test
+    void setupLoadFailureNamesTheSetupAndTheFailedPart() {
+        assertEquals("Could not load inventory setup 'MLM': some equipment items are missing from your bank. Bank the missing items, or turn off Enable Inventory Setup.",
+                MotherloadMineScript.inventorySetupLoadFailedMessage("MLM", false, true, Collections.emptyList()));
+        assertTrue(MotherloadMineScript.inventorySetupLoadFailedMessage("MLM", true, false, null).contains("some inventory items"));
+        assertTrue(MotherloadMineScript.inventorySetupLoadFailedMessage("MLM", false, false, Collections.emptyList()).contains("some equipment and inventory items"));
+    }
+
+    @Test
+    void setupLoadFailureNamesTheMissingItemWhenTheLoaderReportsIt() {
+        assertEquals("Could not load inventory setup 'MLM': Stamina potion(4) is missing from your bank. Bank more, or turn off Enable Inventory Setup.",
+                MotherloadMineScript.inventorySetupLoadFailedMessage("MLM", true, false, Arrays.asList("Stamina potion(4)", "Stamina potion(4)")));
+        assertEquals("Could not load inventory setup 'MLM': Gem bag, Stamina potion(4) are missing from your bank. Bank more, or turn off Enable Inventory Setup.",
+                MotherloadMineScript.inventorySetupLoadFailedMessage("MLM", false, false, Arrays.asList("Gem bag", "Stamina potion(4)")));
+    }
+
+    @Test
+    void noUsablePickaxeMessageSaysTheCarriedPickaxeWasBankedOnlyWhenItWas() {
+        assertEquals("Your inventory setup 'MLM' has no pickaxe your Mining level can use, so your carried pickaxe was put in the bank. Add a usable pickaxe to the setup, or turn off Enable Inventory Setup.",
+                MotherloadMineScript.noUsablePickaxeInSetupMessage("MLM", true));
+        assertEquals("Your inventory setup 'MLM' has no pickaxe your Mining level can use. Add a usable pickaxe to the setup, or turn off Enable Inventory Setup.",
+                MotherloadMineScript.noUsablePickaxeInSetupMessage("MLM", false));
+    }
+
+    @Test
+    void depositKeepsSetupItemsButNotEmptySlotsPayDirtOrOre() {
+        List<InventorySetupsItem> setupItems = Arrays.asList(
+                setupItem(ItemID.JEWL_NECKLACE_OF_SKILLS_6, "Skills necklace(6)", true),
+                setupItem(-1, "", false),
+                null,
+                setupItem(ItemID.PAYDIRT, "Pay-dirt", false),
+                setupItem(ItemID.COAL, "Coal", false),
+                setupItem(ItemID.GEM_BAG, "Gem bag", false),
+                setupItem(ItemID.GEM_BAG, "Gem bag", false));
+
+        assertEquals(Arrays.asList("Skills necklace", "Gem bag"), MotherloadMineScript.setupItemNames(setupItems));
+        assertTrue(MotherloadMineScript.setupItemNames(null).isEmpty());
+    }
+
+    @Test
+    void carriedHammerIsKeptAfterWaterwheelRepair() throws Exception {
+        MotherloadMineScript script = new MotherloadMineScript(null, null, null, null);
+        Method method = MotherloadMineScript.class.getDeclaredMethod("dropHammerIfNeeded");
+        method.setAccessible(true);
+        try (MockedStatic<Rs2Inventory> inventory = mockStatic(Rs2Inventory.class);
+             MockedStatic<Rs2Equipment> equipment = mockStatic(Rs2Equipment.class)) {
+            inventory.when(() -> Rs2Inventory.hasItem("hammer")).thenReturn(true);
+            equipment.when(() -> Rs2Equipment.isWearing("hammer")).thenReturn(false);
+            method.invoke(script);
+            inventory.verify(() -> Rs2Inventory.drop(anyString()), never());
+        }
+    }
+
+    private static InventorySetupsItem setupItem(int id, String name, boolean fuzzy) {
+        return new InventorySetupsItem(id, name, 1, fuzzy, InventorySetupsStackCompareID.None, false, -1);
     }
 
     @Test
